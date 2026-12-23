@@ -1,0 +1,8 @@
+name = "peconnect-api"
+main = "src/index.js"
+compatibility_date = "2026-12-23"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "peconnect-db"
+database_id = "c9ebd740-f86b-416b-97f7-8e7f1ad841a9"
