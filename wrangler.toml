@@ -12,6 +12,6 @@ database_id = "c9ebd740-f86b-416b-97f7-8e7f1ad841a9"
 name = "SIGNALING"
 class_name = "SignalingRoom"
 
-[exports.SignalingRoom]
-type = "durable-object"
-storage = "sqlite"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingRoom"]
