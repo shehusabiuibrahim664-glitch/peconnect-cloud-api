@@ -27,3 +27,31 @@ jobs:
           npx --yes wrangler@4.177.0 d1 execute peconnect-db \
             --remote \
             --command "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name;"
+
+      - name: Inspect users columns (read only)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote --command "PRAGMA table_info(users);"
+
+      - name: Inspect wallet transactions columns (read only)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote --command "PRAGMA table_info(wallet_transactions);"
+
+      - name: Inspect subscription history columns (read only)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote --command "PRAGMA table_info(subscription_history);"
+
+      - name: Inspect call records columns (read only)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote --command "PRAGMA table_info(call_records);"
