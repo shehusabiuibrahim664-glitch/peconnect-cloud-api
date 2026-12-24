@@ -1,3 +1,5 @@
+import { SignalingRoom } from "./signaling.js";
+export { SignalingRoom };
 import bcrypt from "bcryptjs";
 
 const json = (data, status = 200) =>
@@ -6,7 +8,7 @@ const json = (data, status = 200) =>
     headers: {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"
     }
   });
 
@@ -83,6 +85,11 @@ async function verifyToken(token, secret) {
   }
 }
 
+function createObjectId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
 function normalizePhone(phone) {
   let value = String(phone || "").replace(/\D/g, "");
 
@@ -121,7 +128,7 @@ export default {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Headers": "Content-Type, Authorization",
-          "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
+          "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"
         }
       });
     }
@@ -134,6 +141,50 @@ export default {
       }
 
       if (!env.JWT_SECRET) return json({ success: false, error: "JWT secret not configured." }, 500);
+
+      // PECONNECT WEBSOCKET SIGNALING
+      if (path === "/" && request.headers.get("Upgrade") === "websocket") {
+        const token = url.searchParams.get("token");
+
+        if (!token) {
+          return json({ success: false, message: "Authentication required." }, 401);
+        }
+
+        const payload = await verifyToken(token, env.JWT_SECRET);
+
+        if (!payload) {
+          return json({ success: false, message: "Invalid or expired token." }, 401);
+        }
+
+        const user = await env.DB.prepare(
+          "SELECT id, is_active, is_super_admin, subscription_status, subscription_expires_at FROM users WHERE id = ?"
+        ).bind(payload.sub).first();
+
+        if (!user || !user.is_active) {
+          return json({ success: false, message: "Account unavailable." }, 403);
+        }
+
+        const subscriptionValid =
+          user.subscription_status === "active" &&
+          user.subscription_expires_at &&
+          Date.parse(user.subscription_expires_at) > Date.now();
+
+        const canInitiateCalls =
+          Number(user.is_super_admin) === 1 || Boolean(subscriptionValid);
+
+        const id = env.SIGNALING.idFromName("peconnect-global-signaling");
+        const stub = env.SIGNALING.get(id);
+
+        const headers = new Headers(request.headers);
+        headers.set("X-PECONNECT-USER-ID", user.id);
+        headers.set(
+          "X-PECONNECT-CAN-INITIATE-CALL",
+          canInitiateCalls ? "true" : "false"
+        );
+
+        return stub.fetch(new Request(request, { headers }));
+      }
+
 
       if (path === "/api/auth/register" && request.method === "POST") {
         const body = await request.json();
@@ -161,7 +212,7 @@ export default {
           return json({ success: false, error: "Phone number already registered." }, 409);
         }
 
-        const id = crypto.randomUUID();
+        const id = createObjectId();
         const passwordHash = await bcrypt.hash(password, 12);
 
         await env.DB.prepare(`
@@ -229,7 +280,516 @@ export default {
         return json({ success: true, user: publicUser(user) });
       }
 
-      return json({ success: false, error: "Route not found." }, 404);
+
+        // PHASE1_API_ROUTES
+
+        const authHeader = request.headers.get("Authorization") || "";
+        const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+        let currentUser = null;
+
+        if (tokenMatch) {
+          const tokenPayload = await verifyToken(tokenMatch[1], env.JWT_SECRET);
+          if (tokenPayload) {
+            currentUser = await env.DB.prepare(
+              "SELECT * FROM users WHERE id = ? AND is_active = 1"
+            ).bind(tokenPayload.sub).first();
+          }
+        }
+
+        const protectedPaths = [
+          "/api/contacts/lookup",
+          "/api/subscription/",
+          "/api/subscription/auto-renew",
+          "/api/wallet/",
+          "/api/wallet/transactions"
+        ];
+
+        if (protectedPaths.includes(path) && !currentUser) {
+          return json({ success: false, message: "Authentication required." }, 401);
+        }
+
+        if (path === "/api/contacts/lookup" && request.method === "POST") {
+          const body = await request.json();
+          if (!Array.isArray(body.phones) || body.phones.length > 100) {
+            return json({ success: false, message: "A maximum of 100 phone numbers is allowed." }, 400);
+          }
+
+          const phones = [...new Set(body.phones.map(normalizePhone)
+            .filter(phone => /^\d{10,15}$/.test(phone)))];
+
+          if (!phones.length) return json({ success: true, contacts: [] });
+
+          const placeholders = phones.map(() => "?").join(",");
+          const result = await env.DB.prepare(
+            `SELECT id, name, phone FROM users WHERE phone IN (${placeholders}) AND is_active = 1`
+          ).bind(...phones).all();
+
+          return json({
+            success: true,
+            contacts: (result.results || []).map(user => ({
+              id: user.id,
+              name: user.name,
+              phone: user.phone,
+              registered: true
+            }))
+          });
+        }
+
+        if (path === "/api/subscription/" && request.method === "GET") {
+          let status = currentUser.subscription_status || "inactive";
+          const expiresAt = currentUser.subscription_expires_at || null;
+
+          if (status === "active" && (!expiresAt || new Date(expiresAt).getTime() <= Date.now())) {
+            status = "expired";
+          }
+
+          return json({
+            success: true,
+            subscription: {
+              status,
+              expiresAt,
+              autoRenew: Boolean(currentUser.auto_renew),
+              priceNaira: 500,
+              billingPeriod: "monthly",
+              canInitiateOutgoingCalls: status === "active" || currentUser.is_super_admin === 1,
+              incomingCallsFree: true
+            }
+          });
+        }
+
+        if (path === "/api/subscription/auto-renew" && request.method === "PATCH") {
+          const body = await request.json();
+
+          if (body.enabled !== false) {
+            return json({
+              success: false,
+              message: "Auto-renew can only be disabled until payment consent is implemented."
+            }, 409);
+          }
+
+          await env.DB.prepare(
+            "UPDATE users SET auto_renew = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+          ).bind(currentUser.id).run();
+
+          return json({ success: true, message: "Auto-renew disabled." });
+        }
+
+        if (path === "/api/wallet/" && request.method === "GET") {
+          const balanceKobo = Number(currentUser.wallet_balance_kobo || 0);
+
+          return json({
+            success: true,
+            wallet: {
+              balanceKobo,
+              balanceNaira: balanceKobo / 100,
+              currency: "NGN"
+            }
+          });
+        }
+
+        if (path === "/api/wallet/transactions" && request.method === "GET") {
+          const result = await env.DB.prepare(`
+            SELECT type, status, amount_kobo, currency, reference,
+                   description, created_at, completed_at
+            FROM wallet_transactions
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT 50
+          `).bind(currentUser.id).all();
+
+          return json({
+            success: true,
+            transactions: (result.results || []).map(tx => ({
+              type: tx.type,
+              status: tx.status,
+              amountKobo: Number(tx.amount_kobo),
+              amountNaira: Number(tx.amount_kobo) / 100,
+              currency: tx.currency,
+              reference: tx.reference,
+              description: tx.description,
+              createdAt: tx.created_at,
+              completedAt: tx.completed_at
+            }))
+          });
+        }
+
+
+        // PECONNECT_ADMIN_API
+
+        if (path.startsWith("/api/admin/")) {
+          if (!currentUser) {
+            return json({ success: false, message: "Authentication required." }, 401);
+          }
+
+          if (currentUser.role !== "admin") {
+            return json({ success: false, message: "Admin access required." }, 403);
+          }
+
+          if (path === "/api/admin/overview" && request.method === "GET") {
+            const stats = await env.DB.prepare(`
+              SELECT
+                COUNT(*) AS totalUsers,
+                SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS activeAccounts,
+                SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS inactiveAccounts,
+                SUM(CASE WHEN subscription_status = 'active'
+                  AND subscription_expires_at IS NOT NULL
+                  AND subscription_expires_at > CURRENT_TIMESTAMP
+                  THEN 1 ELSE 0 END) AS activeSubscriptions,
+                SUM(CASE WHEN subscription_status = 'expired'
+                  OR (subscription_status = 'active'
+                  AND (subscription_expires_at IS NULL
+                  OR subscription_expires_at <= CURRENT_TIMESTAMP))
+                  THEN 1 ELSE 0 END) AS expiredSubscriptions,
+                SUM(CASE WHEN role = 'admin' AND is_active = 1
+                  THEN 1 ELSE 0 END) AS activeAdmins
+              FROM users
+            `).first();
+
+            return json({ success: true, overview: stats });
+          }
+
+          if (path === "/api/admin/users" && request.method === "GET") {
+            const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+            const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit")) || 20));
+            const search = (url.searchParams.get("search") || "").trim();
+            const role = url.searchParams.get("role");
+            const account = url.searchParams.get("account");
+            const subscription = url.searchParams.get("subscription");
+
+            const conditions = [];
+            const values = [];
+
+            if (search) {
+              conditions.push("(name LIKE ? OR phone LIKE ?)");
+              values.push(`%${search}%`, `%${search}%`);
+            }
+
+            if (role === "user" || role === "admin") {
+              conditions.push("role = ?");
+              values.push(role);
+            }
+
+            if (account === "active" || account === "inactive") {
+              conditions.push("is_active = ?");
+              values.push(account === "active" ? 1 : 0);
+            }
+
+            if (subscription === "active") {
+              conditions.push("subscription_status = 'active' AND subscription_expires_at > CURRENT_TIMESTAMP");
+            } else if (subscription === "expired") {
+              conditions.push("(subscription_status = 'expired' OR (subscription_status = 'active' AND (subscription_expires_at IS NULL OR subscription_expires_at <= CURRENT_TIMESTAMP)))");
+            } else if (subscription === "inactive") {
+              conditions.push("subscription_status = 'inactive'");
+            }
+
+            const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
+
+            const count = await env.DB.prepare(
+              `SELECT COUNT(*) AS total FROM users ${where}`
+            ).bind(...values).first();
+
+            const result = await env.DB.prepare(`
+              SELECT id, name, phone, role, is_active,
+                     subscription_status, subscription_expires_at,
+                     auto_renew, created_at
+              FROM users
+              ${where}
+              ORDER BY created_at DESC, id DESC
+              LIMIT ? OFFSET ?
+            `).bind(...values, limit, (page - 1) * limit).all();
+
+            return json({
+              success: true,
+              users: (result.results || []).map(user => ({
+                id: user.id,
+                name: user.name,
+                phone: user.phone,
+                role: user.role,
+                isActive: Boolean(user.is_active),
+                subscription: {
+                  status: user.subscription_status,
+                  expiresAt: user.subscription_expires_at,
+                  autoRenew: Boolean(user.auto_renew)
+                },
+                createdAt: user.created_at
+              })),
+              pagination: {
+                page,
+                limit,
+                total: Number(count.total || 0),
+                totalPages: Math.ceil(Number(count.total || 0) / limit)
+              }
+            });
+          }
+
+          const statusMatch = path.match(/^\/api\/admin\/users\/([a-f0-9]{24})\/status$/i);
+
+          if (statusMatch && request.method === "PATCH") {
+            const targetId = statusMatch[1].toLowerCase();
+            const body = await request.json();
+
+            if (typeof body.isActive !== "boolean") {
+              return json({ success: false, message: "isActive must be true or false." }, 400);
+            }
+
+            if (targetId === currentUser.id && body.isActive === false) {
+              return json({ success: false, message: "You cannot deactivate your own account." }, 400);
+            }
+
+            const result = await env.DB.prepare(`
+              UPDATE users
+              SET is_active = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+              AND (
+                ? = 1
+                OR role != 'admin'
+                OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1
+              )
+            `).bind(body.isActive ? 1 : 0, targetId, body.isActive ? 1 : 0).run();
+
+            if (!result.meta.changes) {
+              const target = await env.DB.prepare(
+                "SELECT id, role, is_active FROM users WHERE id = ?"
+              ).bind(targetId).first();
+
+              if (!target) {
+                return json({ success: false, message: "User not found." }, 404);
+              }
+
+              if (target.role === "admin" && target.is_active) {
+                return json({ success: false, message: "Cannot deactivate the last active admin." }, 409);
+              }
+
+              return json({ success: false, message: "No changes made." }, 400);
+            }
+
+            return json({ success: true, message: "User status updated." });
+          }
+        }
+
+
+        // PECONNECT_PAYSTACK_FUNDING
+
+        if (
+          (path === "/api/wallet/funding/initialize" ||
+           path === "/api/wallet/funding/verify")
+          && !currentUser
+        ) {
+          return json({ success: false, message: "Authentication required." }, 401);
+        }
+
+        if (path === "/api/wallet/funding/initialize" && request.method === "POST") {
+          if (!env.PAYSTACK_SECRET_KEY) {
+            return json({ success: false, message: "Payment service is not configured." }, 503);
+          }
+
+          const body = await request.json();
+          const amountNaira = Number(body.amountNaira);
+
+          if (!Number.isSafeInteger(amountNaira) ||
+              amountNaira < 100 ||
+              amountNaira > 1000000) {
+            return json({ success: false, message: "Funding amount must be between ₦100 and ₦1,000,000." }, 400);
+          }
+
+          const amountKobo = amountNaira * 100;
+          const reference = `PCW-${Date.now()}-${Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, "0")).join("")}`;
+
+          await env.DB.prepare(`
+            INSERT INTO wallet_transactions
+              (id, user_id, type, status, amount_kobo, currency, reference, description)
+            VALUES (?, ?, 'funding', 'pending', ?, 'NGN', ?, ?)
+          `).bind(
+            createObjectId(),
+            currentUser.id,
+            amountKobo,
+            reference,
+            "Wallet funding"
+          ).run();
+
+          let paymentResponse;
+
+          try {
+            const response = await fetch("https://api.paystack.co/transaction/initialize", {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${env.PAYSTACK_SECRET_KEY}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                email: `user-${currentUser.id}@users.peconnect.name.ng`,
+                amount: amountKobo,
+                currency: "NGN",
+                reference,
+                metadata: {
+                  userId: currentUser.id,
+                  purpose: "PECONNECT wallet funding"
+                }
+              })
+            });
+
+            paymentResponse = await response.json();
+
+            if (!response.ok || !paymentResponse.status ||
+                !paymentResponse.data?.authorization_url) {
+              throw new Error("Paystack initialization failed.");
+            }
+          } catch (error) {
+            await env.DB.prepare(`
+              UPDATE wallet_transactions
+              SET status = 'failed'
+              WHERE reference = ? AND user_id = ? AND status = 'pending'
+            `).bind(reference, currentUser.id).run();
+
+            console.error("Paystack initialize error:", error);
+            return json({ success: false, message: "Unable to initialize payment." }, 502);
+          }
+
+          await env.DB.prepare(`
+            UPDATE wallet_transactions
+            SET paystack_reference = ?
+            WHERE reference = ? AND user_id = ?
+          `).bind(
+            paymentResponse.data.reference || reference,
+            reference,
+            currentUser.id
+          ).run();
+
+          return json({
+            success: true,
+            authorizationUrl: paymentResponse.data.authorization_url,
+            reference,
+            amountNaira,
+            currency: "NGN"
+          });
+        }
+
+        if (path === "/api/wallet/funding/verify" && request.method === "POST") {
+          if (!env.PAYSTACK_SECRET_KEY) {
+            return json({ success: false, message: "Payment service is not configured." }, 503);
+          }
+
+          const body = await request.json();
+          const reference = String(body.reference || "").trim();
+
+          if (!reference || reference.length > 100 ||
+              !/^[A-Za-z0-9.=-]+$/.test(reference)) {
+            return json({ success: false, message: "Invalid payment reference." }, 400);
+          }
+
+          const transaction = await env.DB.prepare(`
+            SELECT * FROM wallet_transactions
+            WHERE reference = ? AND user_id = ? AND type = 'funding'
+          `).bind(reference, currentUser.id).first();
+
+          if (!transaction) {
+            return json({ success: false, message: "Funding transaction not found." }, 404);
+          }
+
+          if (transaction.status === "successful") {
+            const wallet = await env.DB.prepare(
+              "SELECT wallet_balance_kobo FROM users WHERE id = ?"
+            ).bind(currentUser.id).first();
+
+            return json({
+              success: true,
+              credited: false,
+              alreadyCredited: true,
+              status: "successful",
+              balanceKobo: Number(wallet.wallet_balance_kobo)
+            });
+          }
+
+          if (transaction.status !== "pending") {
+            return json({ success: false, message: "This funding transaction is not pending.", status: transaction.status }, 409);
+          }
+
+          let verification;
+
+          try {
+            const response = await fetch(
+              `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+              {
+                headers: {
+                  "Authorization": `Bearer ${env.PAYSTACK_SECRET_KEY}`,
+                  "Content-Type": "application/json"
+                }
+              }
+            );
+
+            verification = await response.json();
+
+            if (!response.ok || !verification.status || !verification.data) {
+              throw new Error("Paystack verification failed.");
+            }
+          } catch (error) {
+            console.error("Paystack verify error:", error);
+            return json({ success: false, message: "Unable to verify payment right now." }, 502);
+          }
+
+          const payment = verification.data;
+
+          if (payment.status !== "success") {
+            if (["failed", "abandoned"].includes(payment.status)) {
+              await env.DB.prepare(`
+                UPDATE wallet_transactions
+                SET status = 'failed'
+                WHERE id = ? AND status = 'pending'
+              `).bind(transaction.id).run();
+            }
+
+            return json({
+              success: false,
+              message: "Payment has not been confirmed.",
+              status: payment.status
+            }, 402);
+          }
+
+          if (
+            payment.reference !== reference ||
+            Number(payment.amount) !== Number(transaction.amount_kobo) ||
+            payment.currency !== "NGN"
+          ) {
+            return json({ success: false, message: "Payment details do not match this transaction." }, 409);
+          }
+
+          const results = await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE users
+              SET wallet_balance_kobo = wallet_balance_kobo + ?,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+              AND EXISTS (
+                SELECT 1 FROM wallet_transactions
+                WHERE id = ? AND status = 'pending'
+              )
+            `).bind(transaction.amount_kobo, currentUser.id, transaction.id),
+
+            env.DB.prepare(`
+              UPDATE wallet_transactions
+              SET status = 'successful',
+                  verified_at = CURRENT_TIMESTAMP,
+                  completed_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND status = 'pending'
+            `).bind(transaction.id)
+          ]);
+
+          const credited = Number(results[0]?.meta?.changes || 0) === 1;
+
+          const wallet = await env.DB.prepare(
+            "SELECT wallet_balance_kobo FROM users WHERE id = ?"
+          ).bind(currentUser.id).first();
+
+          return json({
+            success: true,
+            credited,
+            alreadyCredited: !credited,
+            status: "successful",
+            balanceKobo: Number(wallet.wallet_balance_kobo)
+          });
+        }
+
+        return json({ success: false, error: "Route not found." }, 404);
     } catch (error) {
       console.error("PECONNECT API error:", error);
       return json({ success: false, error: "Internal server error." }, 500);

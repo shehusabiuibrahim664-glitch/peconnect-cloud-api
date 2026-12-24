@@ -1,4 +1,4 @@
-name = "peconnect-api"
+name = "peconnect-cloud-test"
 main = "src/index.js"
 compatibility_date = "2026-12-23"
 
@@ -6,3 +6,12 @@ compatibility_date = "2026-12-23"
 binding = "DB"
 database_name = "peconnect-db"
 database_id = "c9ebd740-f86b-416b-97f7-8e7f1ad841a9"
+
+
+[[durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "SignalingRoom"
+
+[exports.SignalingRoom]
+type = "durable-object"
+storage = "sqlite"
