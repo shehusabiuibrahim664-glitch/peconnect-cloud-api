@@ -64,6 +64,19 @@ jobs:
           npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote \
             --command "SELECT COUNT(*) AS total_users FROM users;"
 
+      - name: Diagnose user authentication data safely
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          echo "Password hash format counts (no hashes displayed):"
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote \
+            --command "SELECT CASE WHEN password_hash LIKE '\$2a\$%' THEN 'bcrypt-2a' WHEN password_hash LIKE '\$2b\$%' THEN 'bcrypt-2b' WHEN password_hash LIKE '\$2y\$%' THEN 'bcrypt-2y' WHEN password_hash IS NULL OR password_hash = '' THEN 'empty' ELSE 'other-format' END AS hash_type, COUNT(*) AS total FROM users GROUP BY hash_type;"
+
+          echo "Phone number format counts (no phone numbers displayed):"
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db --remote \
+            --command "SELECT CASE WHEN length(phone) = 13 AND phone GLOB '234[0-9]*' THEN 'international-234-13-digits' WHEN length(phone) = 11 AND phone GLOB '0[0-9]*' THEN 'local-11-digits' WHEN phone IS NULL OR phone = '' THEN 'empty' ELSE 'other-format' END AS phone_format, COUNT(*) AS total FROM users GROUP BY phone_format;"
+
       - name: Inspect Cloudflare Workers subdomain (read only)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
