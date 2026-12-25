@@ -400,11 +400,29 @@ export default {
           return json({ success: false, error: "Phone and password are required." }, 400);
         }
 
-        const user = await env.DB.prepare(
-          "SELECT * FROM users WHERE phone = ?"
-        ).bind(phone).first();
+        const phoneCandidates = [phone];
 
-        if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+        if (phone.startsWith("234") && phone.length === 13) {
+          phoneCandidates.push("0" + phone.slice(3));
+        }
+
+        const lookup = await env.DB.prepare(
+          "SELECT * FROM users WHERE phone IN (?, ?) LIMIT 2"
+        ).bind(
+          phoneCandidates[0],
+          phoneCandidates[1] || phoneCandidates[0]
+        ).all();
+
+        const matchedUsers = lookup.results || [];
+
+        // Fail safely if both phone formats exist as separate accounts.
+        if (matchedUsers.length !== 1) {
+          return json({ success: false, error: "Invalid phone number or password." }, 401);
+        }
+
+        const user = matchedUsers[0];
+
+        if (!(await bcrypt.compare(password, user.password_hash))) {
           return json({ success: false, error: "Invalid phone number or password." }, 401);
         }
 
