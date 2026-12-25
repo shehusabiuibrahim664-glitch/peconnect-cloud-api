@@ -140,6 +140,168 @@ export default {
         return json({ success: true, service: "PECONNECT API" });
       }
 
+
+      // PECONNECT PAYSTACK WEBHOOK
+      if (path === "/api/paystack/webhook" && request.method === "POST") {
+        if (!env.PAYSTACK_SECRET_KEY) {
+          return json({ success: false, error: "Payment service is not configured." }, 503);
+        }
+
+        const signature = request.headers.get("x-paystack-signature") || "";
+
+        if (!/^[a-f0-9]{128}$/i.test(signature)) {
+          return json({ success: false, error: "Invalid Paystack signature." }, 401);
+        }
+
+        const rawBody = await request.arrayBuffer();
+
+        if (rawBody.byteLength > 1024 * 1024) {
+          return json({ success: false, error: "Webhook payload too large." }, 413);
+        }
+
+        const signingKey = await crypto.subtle.importKey(
+          "raw",
+          new TextEncoder().encode(env.PAYSTACK_SECRET_KEY),
+          { name: "HMAC", hash: "SHA-512" },
+          false,
+          ["verify"]
+        );
+
+        const signatureBytes = Uint8Array.from(
+          signature.match(/.{2}/g),
+          byte => Number.parseInt(byte, 16)
+        );
+
+        const validSignature = await crypto.subtle.verify(
+          "HMAC",
+          signingKey,
+          signatureBytes,
+          rawBody
+        );
+
+        if (!validSignature) {
+          return json({ success: false, error: "Invalid Paystack signature." }, 401);
+        }
+
+        let event;
+
+        try {
+          event = JSON.parse(new TextDecoder().decode(rawBody));
+        } catch {
+          return json({ success: false, error: "Invalid webhook payload." }, 400);
+        }
+
+        if (event.event !== "charge.success") {
+          return json({ success: true, message: "Event ignored." });
+        }
+
+        const reference = String(event.data?.reference || "").trim();
+
+        if (!reference || reference.length > 100 ||
+            !/^[A-Za-z0-9.=-]+$/.test(reference)) {
+          return json({ success: false, error: "Invalid transaction reference." }, 400);
+        }
+
+        const transaction = await env.DB.prepare(`
+          SELECT id, user_id, type, status, amount_kobo, currency,
+                 reference, paystack_reference
+          FROM wallet_transactions
+          WHERE reference = ? AND type = 'funding'
+        `).bind(reference).first();
+
+        if (!transaction) {
+          return json({ success: true, message: "Unknown transaction ignored." });
+        }
+
+        if (transaction.status === "successful") {
+          return json({
+            success: true,
+            credited: false,
+            alreadyCredited: true
+          });
+        }
+
+        if (transaction.status !== "pending") {
+          return json({ success: true, message: "Non-pending transaction ignored." });
+        }
+
+        let verification;
+
+        try {
+          const response = await fetch(
+            `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+            {
+              headers: {
+                "Authorization": `Bearer ${env.PAYSTACK_SECRET_KEY}`,
+                "Content-Type": "application/json"
+              }
+            }
+          );
+
+          verification = await response.json();
+
+          if (!response.ok || !verification.status || !verification.data) {
+            console.error("Paystack webhook verification unavailable.");
+            return json({ success: false, error: "Unable to verify payment." }, 502);
+          }
+        } catch (error) {
+          console.error("Paystack webhook verification error:", error);
+          return json({ success: false, error: "Unable to verify payment." }, 502);
+        }
+
+        const payment = verification.data;
+
+        if (payment.status !== "success") {
+          return json({ success: true, message: "Payment not successful; ignored." });
+        }
+
+        if (
+          payment.reference !== reference ||
+          (transaction.paystack_reference &&
+           payment.reference !== transaction.paystack_reference) ||
+          Number(payment.amount) !== Number(transaction.amount_kobo) ||
+          payment.currency !== "NGN" ||
+          String(payment.metadata?.userId || "") !== transaction.user_id ||
+          payment.metadata?.purpose !== "PECONNECT wallet funding"
+        ) {
+          console.error("Paystack webhook transaction details mismatch.");
+          return json({ success: false, error: "Payment details mismatch." }, 409);
+        }
+
+        const results = await env.DB.batch([
+          env.DB.prepare(`
+            UPDATE users
+            SET wallet_balance_kobo = wallet_balance_kobo + ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            AND EXISTS (
+              SELECT 1 FROM wallet_transactions
+              WHERE id = ? AND status = 'pending'
+            )
+          `).bind(
+            transaction.amount_kobo,
+            transaction.user_id,
+            transaction.id
+          ),
+
+          env.DB.prepare(`
+            UPDATE wallet_transactions
+            SET status = 'successful',
+                verified_at = CURRENT_TIMESTAMP,
+                completed_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending'
+          `).bind(transaction.id)
+        ]);
+
+        const credited = Number(results[0]?.meta?.changes || 0) === 1;
+
+        return json({
+          success: true,
+          credited,
+          alreadyCredited: !credited
+        });
+      }
+
       if (!env.JWT_SECRET) return json({ success: false, error: "JWT secret not configured." }, 500);
 
       // PECONNECT WEBSOCKET SIGNALING
