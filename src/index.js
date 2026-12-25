@@ -120,7 +120,7 @@ function publicUser(user) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const path = url.pathname;
+    const path = url.pathname === "/api/wallet" ? "/api/wallet/" : url.pathname;
 
     if (request.method === "OPTIONS") {
       return new Response(null, {
