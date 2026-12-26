@@ -43,7 +43,8 @@ export class SignalingRoom extends DurableObject {
     this.clients.set(userId, server);
 
     server.send(JSON.stringify({
-      type: "connected",
+      type: "authenticated",
+      success: true,
       userId
     }));
 
