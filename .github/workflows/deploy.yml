@@ -30,6 +30,10 @@ jobs:
           secrets: |
             JWT_SECRET
             PAYSTACK_SECRET_KEY
+            TURN_KEY_ID
+            TURN_KEY_API_TOKEN
         env:
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           PAYSTACK_SECRET_KEY: ${{ secrets.PAYSTACK_SECRET_KEY }}
+          TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+          TURN_KEY_API_TOKEN: ${{ secrets.TURN_KEY_API_TOKEN }}

@@ -348,6 +348,73 @@ export default {
       }
 
 
+      // PECONNECT CLOUDFLARE TURN CREDENTIALS
+      if (path === "/api/turn/credentials" && request.method === "GET") {
+        const authorization = request.headers.get("Authorization") || "";
+        const match = authorization.match(/^Bearer\s+(.+)$/i);
+
+        if (!match) {
+          return json({ success: false, error: "Authentication required." }, 401);
+        }
+
+        const payload = await verifyToken(match[1], env.JWT_SECRET);
+
+        if (!payload) {
+          return json({ success: false, error: "Invalid or expired token." }, 401);
+        }
+
+        const user = await env.DB.prepare(
+          "SELECT id FROM users WHERE id = ? AND is_active = 1"
+        ).bind(payload.sub).first();
+
+        if (!user) {
+          return json({ success: false, error: "Account unavailable." }, 403);
+        }
+
+        if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) {
+          return json({ success: false, error: "Calling service is not configured." }, 503);
+        }
+
+        try {
+          const turnResponse = await fetch(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
+            {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${env.TURN_KEY_API_TOKEN}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({ ttl: 86400 })
+            }
+          );
+
+          if (!turnResponse.ok) {
+            return json({ success: false, error: "Unable to prepare calling credentials." }, 502);
+          }
+
+          const turnData = await turnResponse.json();
+
+          if (!Array.isArray(turnData.iceServers) || turnData.iceServers.length === 0) {
+            return json({ success: false, error: "Calling servers are unavailable." }, 502);
+          }
+
+          return new Response(JSON.stringify({
+            success: true,
+            expiresAt: Math.floor(Date.now() / 1000) + 86400,
+            iceServers: turnData.iceServers
+          }), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              "Access-Control-Allow-Origin": "*"
+            }
+          });
+        } catch {
+          return json({ success: false, error: "Unable to prepare calling credentials." }, 502);
+        }
+      }
+
       if (path === "/api/auth/register" && request.method === "POST") {
         const body = await request.json();
         const name = String(body.name || "").trim();
