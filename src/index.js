@@ -548,7 +548,8 @@ export default {
           "/api/subscription/",
           "/api/subscription/auto-renew",
           "/api/wallet/",
-          "/api/wallet/transactions"
+          "/api/wallet/transactions",
+          "/api/calls/history"
         ];
 
         if (protectedPaths.includes(path) && !currentUser) {
@@ -660,6 +661,85 @@ export default {
           });
         }
 
+
+
+        // PECONNECT_CALL_HISTORY_API
+        if (path === "/api/calls/history") {
+          if (request.method !== "GET") {
+            return json({ success: false, message: "Method not allowed." }, 405);
+          }
+
+          const page = Math.max(
+            1,
+            Math.floor(Number(url.searchParams.get("page")) || 1)
+          );
+          const limit = Math.min(
+            50,
+            Math.max(1, Math.floor(Number(url.searchParams.get("limit")) || 20))
+          );
+          const offset = (page - 1) * limit;
+
+          const countResult = await env.DB.prepare(`
+            SELECT COUNT(*) AS total
+            FROM call_records
+            WHERE caller_id = ? OR receiver_id = ?
+          `).bind(currentUser.id, currentUser.id).first();
+
+          const result = await env.DB.prepare(`
+            SELECT
+              cr.id,
+              cr.caller_id,
+              cr.receiver_id,
+              cr.call_type,
+              cr.status,
+              cr.started_at,
+              cr.ended_at,
+              cr.duration_seconds,
+              cr.created_at,
+              other.name AS other_user_name
+            FROM call_records cr
+            LEFT JOIN users other
+              ON other.id = CASE
+                WHEN cr.caller_id = ? THEN cr.receiver_id
+                ELSE cr.caller_id
+              END
+            WHERE cr.caller_id = ? OR cr.receiver_id = ?
+            ORDER BY cr.created_at DESC
+            LIMIT ? OFFSET ?
+          `).bind(
+            currentUser.id,
+            currentUser.id,
+            currentUser.id,
+            limit,
+            offset
+          ).all();
+
+          const total = Number(countResult?.total || 0);
+
+          return json({
+            success: true,
+            calls: (result.results || []).map(call => ({
+              id: call.id,
+              direction: call.receiver_id === currentUser.id ? "incoming" : "outgoing",
+              otherUserId: call.caller_id === currentUser.id
+                ? call.receiver_id
+                : call.caller_id,
+              otherUserName: call.other_user_name || "PECONNECT user",
+              callType: call.call_type,
+              status: call.status,
+              startedAt: call.started_at,
+              endedAt: call.ended_at,
+              durationSeconds: Number(call.duration_seconds || 0),
+              createdAt: call.created_at
+            })),
+            pagination: {
+              page,
+              limit,
+              total,
+              totalPages: Math.ceil(total / limit)
+            }
+          });
+        }
 
         // PECONNECT_ADMIN_API
 

@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 export class SignalingRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.env = env;
     this.clients = new Map();
 
     for (const ws of this.ctx.getWebSockets()) {
@@ -75,6 +76,64 @@ export class SignalingRoom extends DurableObject {
 
   async saveCalls(calls) {
     await this.ctx.storage.put("active_calls", calls);
+  }
+
+  async updateCallRecord(call, status, endedAt = new Date().toISOString()) {
+    const started = call.startedAt ? Date.parse(call.startedAt) : NaN;
+    const ended = Date.parse(endedAt);
+    const duration = status === "ended" && Number.isFinite(started)
+      ? Math.max(0, Math.floor((ended - started) / 1000))
+      : 0;
+
+    await this.env.DB.prepare(`
+      UPDATE call_records
+      SET status = ?, ended_at = ?, duration_seconds = ?
+      WHERE id = ?
+    `).bind(status, endedAt, duration, call.callId).run();
+  }
+
+  async scheduleCallAlarm(calls) {
+    const expiries = Object.values(calls)
+      .filter(call => call.status === "ringing" && call.expiresAt)
+      .map(call => call.expiresAt);
+
+    if (expiries.length) {
+      await this.ctx.storage.setAlarm(Math.min(...expiries));
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  async alarm() {
+    const calls = await this.getCalls();
+    const now = Date.now();
+    let changed = false;
+
+    for (const [callId, call] of Object.entries(calls)) {
+      if (call.status === "ringing" && call.expiresAt <= now) {
+        await this.updateCallRecord(call, "missed");
+        delete calls[callId];
+        changed = true;
+
+        await this.sendTo(call.caller, {
+          type: "call:ended",
+          callId,
+          from: call.receiver
+        });
+
+        await this.sendTo(call.receiver, {
+          type: "call:ended",
+          callId,
+          from: call.caller
+        });
+      }
+    }
+
+    if (changed) {
+      await this.saveCalls(calls);
+    }
+
+    await this.scheduleCallAlarm(calls);
   }
 
   async sendTo(userId, data) {
@@ -186,9 +245,53 @@ export class SignalingRoom extends DurableObject {
       return;
     }
 
+    const receiverUser = await this.env.DB.prepare(`
+      SELECT id FROM users WHERE id = ?
+    `).bind(receiverId).first();
+
+    if (!receiverUser) {
+      ws.send(JSON.stringify({
+        type: "error",
+        message: "User not found."
+      }));
+      return;
+    }
+
+    const calls = await this.getCalls();
+    let staleCallsRemoved = false;
+    const now = Date.now();
+
+    for (const [id, call] of Object.entries(calls)) {
+      if (
+        call.status === "ringing" &&
+        call.expiresAt &&
+        call.expiresAt <= now
+      ) {
+        await this.updateCallRecord(call, "missed");
+        delete calls[id];
+        staleCallsRemoved = true;
+      }
+    }
+
+    if (staleCallsRemoved) {
+      await this.saveCalls(calls);
+      await this.scheduleCallAlarm(calls);
+    }
+
     const receiver = this.findSocket(receiverId);
 
     if (!receiver) {
+      await this.env.DB.prepare(`
+        INSERT INTO call_records
+          (id, caller_id, receiver_id, call_type, status, ended_at)
+        VALUES (?, ?, ?, ?, 'missed', CURRENT_TIMESTAMP)
+      `).bind(
+        crypto.randomUUID(),
+        userId,
+        receiverId,
+        mode
+      ).run();
+
       ws.send(JSON.stringify({
         type: "error",
         message: "User is offline."
@@ -196,14 +299,7 @@ export class SignalingRoom extends DurableObject {
       return;
     }
 
-    const calls = await this.getCalls();
-
-    for (const [id, call] of Object.entries(calls)) {
-      if (call.expiresAt && call.expiresAt < Date.now()) {
-        delete calls[id];
-        continue;
-      }
-
+    for (const call of Object.values(calls)) {
       if (
         call.caller === userId ||
         call.receiver === userId ||
@@ -229,7 +325,19 @@ export class SignalingRoom extends DurableObject {
       expiresAt: Date.now() + 60000
     };
 
+    await this.env.DB.prepare(`
+      INSERT INTO call_records
+        (id, caller_id, receiver_id, call_type, status)
+      VALUES (?, ?, ?, ?, 'ringing')
+    `).bind(
+      callId,
+      userId,
+      receiverId,
+      mode
+    ).run();
+
     await this.saveCalls(calls);
+    await this.scheduleCallAlarm(calls);
 
     ws.send(JSON.stringify({
       type: "call:started",
@@ -264,9 +372,18 @@ export class SignalingRoom extends DurableObject {
     }
 
     call.status = "accepted";
+    call.startedAt = new Date().toISOString();
     call.expiresAt = null;
 
+    await this.env.DB.prepare(`
+      UPDATE call_records
+      SET status = 'answered',
+          started_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(call.callId).run();
+
     await this.saveCalls(calls);
+    await this.scheduleCallAlarm(calls);
 
     await this.sendTo(call.caller, {
       type: "call:accepted",
@@ -320,8 +437,23 @@ export class SignalingRoom extends DurableObject {
       ? call.receiver
       : call.caller;
 
+    let recordStatus;
+
+    if (receiverOnly) {
+      recordStatus = "rejected";
+    } else if (call.status === "accepted") {
+      recordStatus = "ended";
+    } else if (call.caller === userId) {
+      recordStatus = "cancelled";
+    } else {
+      recordStatus = "missed";
+    }
+
+    await this.updateCallRecord(call, recordStatus);
+
     delete calls[callId];
     await this.saveCalls(calls);
+    await this.scheduleCallAlarm(calls);
 
     await this.sendTo(otherUser, {
       type: eventType,
@@ -359,6 +491,14 @@ export class SignalingRoom extends DurableObject {
           ? call.receiver
           : call.caller;
 
+        const recordStatus = call.status === "accepted"
+          ? "ended"
+          : call.caller === userId
+            ? "cancelled"
+            : "missed";
+
+        await this.updateCallRecord(call, recordStatus);
+
         await this.sendTo(otherUser, {
           type: "call:ended",
           callId,
@@ -370,6 +510,7 @@ export class SignalingRoom extends DurableObject {
     }
 
     await this.saveCalls(calls);
+    await this.scheduleCallAlarm(calls);
   }
 
   async webSocketError(ws) {
