@@ -1,0 +1,93 @@
+name: PECONNECT Group Messaging Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "migrations/**"
+      - "tests/**"
+      - ".github/workflows/group-messaging-test.yml"
+      - "wrangler.toml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "migrations/**"
+      - "tests/**"
+      - ".github/workflows/group-messaging-test.yml"
+      - "wrangler.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  group-messaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Create isolated local D1 schema
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --local \
+            --file=tests/fixtures/test-users.sql
+
+          for migration in migrations/*.sql; do
+            echo "Applying local migration: $migration"
+            npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+              --local \
+              --file="$migration"
+          done
+
+      - name: Start Worker locally
+        env:
+          JWT_SECRET: peconnect-ci-only-test-secret
+        run: |
+          npx --yes wrangler@4.177.0 dev \
+            --local \
+            --ip 127.0.0.1 \
+            --port 8787 \
+            --var JWT_SECRET:peconnect-ci-only-test-secret \
+            > /tmp/peconnect-worker.log 2>&1 &
+
+          echo $! > /tmp/peconnect-worker.pid
+
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:8787/health; then
+              echo
+              echo "Worker is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Worker failed to start:"
+          cat /tmp/peconnect-worker.log
+          exit 1
+
+      - name: Run group messaging integration tests
+        run: node tests/group-messaging.integration.mjs
+
+      - name: Show Worker logs if test fails
+        if: failure()
+        run: cat /tmp/peconnect-worker.log
+
+      - name: Stop local Worker
+        if: always()
+        run: |
+          if [ -f /tmp/peconnect-worker.pid ]; then
+            kill "$(cat /tmp/peconnect-worker.pid)" || true
+          fi
