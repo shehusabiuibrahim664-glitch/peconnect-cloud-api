@@ -544,6 +544,235 @@ export default {
         }
 
 
+
+
+        // PECONNECT PRIVATE MESSAGING API
+
+        if (url.pathname.startsWith("/api/chats")) {
+          if (!currentUser) {
+            return json({ success: false, message: "Authentication required." }, 401);
+          }
+
+          const chatPath = url.pathname;
+          const method = request.method;
+
+          if (chatPath === "/api/chats/private" && method === "POST") {
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return json({ success: false, message: "Invalid JSON." }, 400);
+            }
+
+            const recipientId = String(body?.recipientId || "").trim();
+
+            if (!/^[a-f0-9]{24}$/.test(recipientId) || recipientId === currentUser.id) {
+              return json({ success: false, message: "Invalid recipient ID." }, 400);
+            }
+
+            const recipient = await env.DB.prepare(
+              "SELECT id, name FROM users WHERE id = ? AND is_active = 1"
+            ).bind(recipientId).first();
+
+            if (!recipient) {
+              return json({ success: false, message: "Recipient not found." }, 404);
+            }
+
+            const privateKey = [currentUser.id, recipientId].sort().join(":");
+
+            await env.DB.prepare(`
+              INSERT INTO conversations (id, type, private_key, created_by)
+              VALUES (?, 'private', ?, ?)
+              ON CONFLICT(private_key) DO NOTHING
+            `).bind(createObjectId(), privateKey, currentUser.id).run();
+
+            const conversation = await env.DB.prepare(
+              "SELECT id, type, created_at FROM conversations WHERE private_key = ?"
+            ).bind(privateKey).first();
+
+            if (!conversation) {
+              return json({ success: false, message: "Conversation creation failed." }, 500);
+            }
+
+            await env.DB.batch([
+              env.DB.prepare(`
+                INSERT OR IGNORE INTO conversation_members
+                (conversation_id, user_id, role)
+                VALUES (?, ?, 'member')
+              `).bind(conversation.id, currentUser.id),
+              env.DB.prepare(`
+                INSERT OR IGNORE INTO conversation_members
+                (conversation_id, user_id, role)
+                VALUES (?, ?, 'member')
+              `).bind(conversation.id, recipientId)
+            ]);
+
+            return json({
+              success: true,
+              conversation: {
+                id: conversation.id,
+                type: conversation.type,
+                createdAt: conversation.created_at
+              },
+              recipient: {
+                id: recipient.id,
+                name: recipient.name
+              }
+            });
+          }
+
+          if (chatPath === "/api/chats" && method === "GET") {
+            const result = await env.DB.prepare(`
+              SELECT
+                c.id,
+                c.created_at,
+                c.updated_at,
+                c.last_message_at,
+                peer.id AS peer_id,
+                peer.name AS peer_name,
+                (
+                  SELECT body FROM messages m
+                  WHERE m.conversation_id = c.id
+                    AND m.deleted_at IS NULL
+                  ORDER BY m.created_at DESC, m.id DESC
+                  LIMIT 1
+                ) AS last_message,
+                (
+                  SELECT COUNT(*) FROM messages unread
+                  WHERE unread.conversation_id = c.id
+                    AND unread.sender_id != ?
+                    AND unread.deleted_at IS NULL
+                    AND unread.created_at > COALESCE(cm.last_read_at, '1970-01-01 00:00:00')
+                ) AS unread_count
+              FROM conversation_members cm
+              JOIN conversations c ON c.id = cm.conversation_id
+              JOIN conversation_members pm
+                ON pm.conversation_id = c.id
+                AND pm.user_id != cm.user_id
+              JOIN users peer ON peer.id = pm.user_id
+              WHERE cm.user_id = ? AND c.type = 'private'
+              ORDER BY c.last_message_at DESC, c.created_at DESC
+              LIMIT 100
+            `).bind(currentUser.id, currentUser.id).all();
+
+            return json({
+              success: true,
+              conversations: (result.results || []).map(row => ({
+                id: row.id,
+                createdAt: row.created_at,
+                updatedAt: row.updated_at,
+                lastMessageAt: row.last_message_at,
+                peer: { id: row.peer_id, name: row.peer_name },
+                lastMessage: row.last_message,
+                unreadCount: Number(row.unread_count || 0)
+              }))
+            });
+          }
+
+          const match = chatPath.match(/^\/api\/chats\/([a-f0-9]{24})\/messages$/);
+
+          if (match) {
+            const conversationId = match[1];
+
+            const member = await env.DB.prepare(`
+              SELECT conversation_id FROM conversation_members
+              WHERE conversation_id = ? AND user_id = ?
+            `).bind(conversationId, currentUser.id).first();
+
+            if (!member) {
+              return json({ success: false, message: "Conversation not found." }, 404);
+            }
+
+            if (method === "GET") {
+              const requested = Number(url.searchParams.get("limit") || 30);
+              const limit = Number.isInteger(requested)
+                ? Math.min(Math.max(requested, 1), 50)
+                : 30;
+
+              const result = await env.DB.prepare(`
+                SELECT id, sender_id, body, created_at, edited_at
+                FROM messages
+                WHERE conversation_id = ? AND deleted_at IS NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+              `).bind(conversationId, limit).all();
+
+              await env.DB.prepare(`
+                UPDATE conversation_members
+                SET last_read_at = CURRENT_TIMESTAMP
+                WHERE conversation_id = ? AND user_id = ?
+              `).bind(conversationId, currentUser.id).run();
+
+              const messages = (result.results || []).reverse().map(m => ({
+                id: m.id,
+                senderId: m.sender_id,
+                body: m.body,
+                createdAt: m.created_at,
+                editedAt: m.edited_at
+              }));
+
+              return json({ success: true, messages });
+            }
+
+            if (method === "POST") {
+              let body;
+              try {
+                body = await request.json();
+              } catch {
+                return json({ success: false, message: "Invalid JSON." }, 400);
+              }
+
+              const messageBody = typeof body?.body === "string"
+                ? body.body.trim()
+                : "";
+
+              if (!messageBody || messageBody.length > 5000) {
+                return json({
+                  success: false,
+                  message: "Message must contain between 1 and 5000 characters."
+                }, 400);
+              }
+
+              const messageId = createObjectId();
+
+              await env.DB.batch([
+                env.DB.prepare(`
+                  INSERT INTO messages (id, conversation_id, sender_id, body)
+                  VALUES (?, ?, ?, ?)
+                `).bind(messageId, conversationId, currentUser.id, messageBody),
+                env.DB.prepare(`
+                  UPDATE conversations
+                  SET last_message_at = CURRENT_TIMESTAMP,
+                      updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ?
+                `).bind(conversationId)
+              ]);
+
+              const saved = await env.DB.prepare(`
+                SELECT id, sender_id, body, created_at
+                FROM messages WHERE id = ?
+              `).bind(messageId).first();
+
+              return json({
+                success: true,
+                message: {
+                  id: saved.id,
+                  senderId: saved.sender_id,
+                  body: saved.body,
+                  createdAt: saved.created_at
+                }
+              }, 201);
+            }
+
+            return json({ success: false, message: "Method not allowed." }, 405);
+          }
+
+          return json({ success: false, message: "Chat endpoint not found." }, 404);
+        }
+
+        // END PECONNECT PRIVATE MESSAGING API
+
+
         // PECONNECT MEDIA API — R2 + D1
         const mediaIdMatch = path.match(/^\/api\/media\/([a-f0-9]{24})$/);
         const isMediaUpload = path === "/api/media/upload";
