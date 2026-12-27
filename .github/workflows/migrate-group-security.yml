@@ -1,0 +1,92 @@
+name: PECONNECT Group Security D1 Migration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: peconnect-group-security-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check existing D1 column
+        id: check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --remote \
+            --command "PRAGMA table_info(group_members);" \
+            > /tmp/group-columns.txt
+
+          cat /tmp/group-columns.txt
+
+          if grep -q 'last_read_message_id' /tmp/group-columns.txt; then
+            echo "Migration column already exists."
+            echo "already_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Migration column does not exist."
+            echo "already_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply security migration
+        if: steps.check.outputs.already_exists == 'false'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --remote \
+            --file migrations/0004_group_security_improvements.sql
+
+      - name: Ensure existing read markers are backfilled
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --remote \
+            --command "UPDATE group_members SET last_read_message_id = (SELECT m.id FROM group_messages m WHERE m.group_id = group_members.group_id AND group_members.last_read_at IS NOT NULL AND m.created_at <= group_members.last_read_at ORDER BY m.created_at DESC, m.id DESC LIMIT 1) WHERE last_read_at IS NOT NULL AND last_read_message_id IS NULL;"
+
+      - name: Verify migration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --remote \
+            --command "PRAGMA table_info(group_members);" \
+            > /tmp/group-verify.txt
+
+          cat /tmp/group-verify.txt
+
+          if ! grep -q 'last_read_message_id' /tmp/group-verify.txt; then
+            echo "ERROR: Migration verification failed."
+            exit 1
+          fi
+
+          echo "SUCCESS: Group security migration verified."
