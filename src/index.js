@@ -669,6 +669,674 @@ export default {
             });
           }
 
+
+          // PECONNECT GROUP MESSAGING API
+
+          if (chatPath === "/api/chats/groups" && method === "POST") {
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return json({ success: false, message: "Invalid JSON." }, 400);
+            }
+
+            const name = typeof body?.name === "string" ? body.name.trim() : "";
+            const description = typeof body?.description === "string"
+              ? body.description.trim()
+              : "";
+
+            if (name.length < 2 || name.length > 60 || description.length > 500) {
+              return json({
+                success: false,
+                message: "Group name must be 2–60 characters and description must not exceed 500 characters."
+              }, 400);
+            }
+
+            const groupId = createObjectId();
+
+            await env.DB.batch([
+              env.DB.prepare(`
+                INSERT INTO group_chats (id, name, description, created_by)
+                VALUES (?, ?, ?, ?)
+              `).bind(groupId, name, description, currentUser.id),
+              env.DB.prepare(`
+                INSERT INTO group_members (group_id, user_id, role, added_by)
+                VALUES (?, ?, 'admin', ?)
+              `).bind(groupId, currentUser.id, currentUser.id)
+            ]);
+
+            return json({
+              success: true,
+              group: {
+                id: groupId,
+                name,
+                description,
+                createdBy: currentUser.id,
+                role: "admin"
+              }
+            }, 201);
+          }
+
+          if (chatPath === "/api/chats/groups" && method === "GET") {
+            const result = await env.DB.prepare(`
+              SELECT
+                g.id,
+                g.name,
+                g.description,
+                g.created_by,
+                g.created_at,
+                g.updated_at,
+                g.last_message_at,
+                gm.role,
+                (
+                  SELECT body FROM group_messages m
+                  WHERE m.group_id = g.id AND m.deleted_at IS NULL
+                  ORDER BY m.created_at DESC, m.id DESC
+                  LIMIT 1
+                ) AS last_message,
+                (
+                  SELECT COUNT(*) FROM group_messages unread
+                  WHERE unread.group_id = g.id
+                    AND unread.sender_id != ?
+                    AND unread.deleted_at IS NULL
+                    AND (
+                      gm.last_read_message_id IS NULL
+                      OR unread.created_at > COALESCE((
+                        SELECT marker.created_at
+                        FROM group_messages marker
+                        WHERE marker.id = gm.last_read_message_id
+                          AND marker.group_id = g.id
+                      ), '')
+                      OR (
+                        unread.created_at = COALESCE((
+                          SELECT marker.created_at
+                          FROM group_messages marker
+                          WHERE marker.id = gm.last_read_message_id
+                            AND marker.group_id = g.id
+                        ), '')
+                        AND unread.id > gm.last_read_message_id
+                      )
+                    )
+                ) AS unread_count,
+                (
+                  SELECT COUNT(*) FROM group_members members
+                  WHERE members.group_id = g.id AND members.left_at IS NULL
+                ) AS member_count
+              FROM group_members gm
+              JOIN group_chats g ON g.id = gm.group_id
+              WHERE gm.user_id = ?
+                AND gm.left_at IS NULL
+                AND g.is_active = 1
+              ORDER BY g.last_message_at DESC, g.created_at DESC
+              LIMIT 100
+            `).bind(currentUser.id, currentUser.id).all();
+
+            return json({
+              success: true,
+              groups: (result.results || []).map(row => ({
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                createdBy: row.created_by,
+                createdAt: row.created_at,
+                updatedAt: row.updated_at,
+                lastMessageAt: row.last_message_at,
+                lastMessage: row.last_message,
+                role: row.role,
+                memberCount: Number(row.member_count || 0),
+                unreadCount: Number(row.unread_count || 0)
+              }))
+            });
+          }
+
+          // PECONNECT: Promote an active group member to admin.
+          const promoteAdminMatch = chatPath.match(
+            /^\/api\/chats\/groups\/([a-f0-9]{24})\/admins$/
+          );
+
+          if (promoteAdminMatch && method === "POST") {
+            const groupId = promoteAdminMatch[1];
+
+            const creatorMembership = await env.DB.prepare(`
+              SELECT g.created_by
+              FROM group_chats g
+              JOIN group_members gm ON gm.group_id = g.id
+              WHERE g.id = ?
+                AND g.is_active = 1
+                AND gm.user_id = ?
+                AND gm.left_at IS NULL
+            `).bind(groupId, currentUser.id).first();
+
+            if (!creatorMembership) {
+              return json({ success: false, message: "Group not found." }, 404);
+            }
+
+            if (creatorMembership.created_by !== currentUser.id) {
+              return json({ success: false, message: "Only the group creator can promote admins." }, 403);
+            }
+
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return json({ success: false, message: "Invalid JSON." }, 400);
+            }
+
+            const targetUserId = typeof body?.userId === "string"
+              ? body.userId.trim()
+              : "";
+
+            if (!/^[a-f0-9]{24}$/.test(targetUserId) ||
+                targetUserId === currentUser.id) {
+              return json({ success: false, message: "A valid other member ID is required." }, 400);
+            }
+
+            const target = await env.DB.prepare(`
+              SELECT role
+              FROM group_members
+              WHERE group_id = ?
+                AND user_id = ?
+                AND left_at IS NULL
+            `).bind(groupId, targetUserId).first();
+
+            if (!target) {
+              return json({ success: false, message: "Active group member not found." }, 404);
+            }
+
+            if (target.role === "admin") {
+              return json({ success: false, message: "This member is already an admin." }, 409);
+            }
+
+            await env.DB.prepare(`
+              UPDATE group_members
+              SET role = 'admin'
+              WHERE group_id = ?
+                AND user_id = ?
+                AND left_at IS NULL
+            `).bind(groupId, targetUserId).run();
+
+            return json({
+              success: true,
+              message: "Group member promoted to admin."
+            });
+          }
+
+
+          // PECONNECT: Transfer group ownership.
+          const transferOwnershipMatch = chatPath.match(
+            /^\/api\/chats\/groups\/([a-f0-9]{24})\/transfer-ownership$/
+          );
+
+          if (transferOwnershipMatch && method === "POST") {
+            const groupId = transferOwnershipMatch[1];
+
+            const creator = await env.DB.prepare(`
+              SELECT g.created_by
+              FROM group_chats g
+              JOIN group_members gm ON gm.group_id = g.id
+              WHERE g.id = ?
+                AND g.is_active = 1
+                AND gm.user_id = ?
+                AND gm.left_at IS NULL
+              `).bind(groupId, currentUser.id).first();
+
+            if (!creator) {
+              return json({ success: false, message: "Group not found." }, 404);
+            }
+
+            if (creator.created_by !== currentUser.id) {
+              return json({
+                success: false,
+                message: "Only the group creator can transfer ownership."
+              }, 403);
+            }
+
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return json({ success: false, message: "Invalid JSON." }, 400);
+            }
+
+            const targetUserId = typeof body?.userId === "string"
+              ? body.userId.trim()
+              : "";
+
+            if (!/^[a-f0-9]{24}$/.test(targetUserId) ||
+                targetUserId === currentUser.id) {
+              return json({
+                success: false,
+                message: "A valid other member ID is required."
+              }, 400);
+            }
+
+            const target = await env.DB.prepare(`
+              SELECT gm.role
+              FROM group_members gm
+              JOIN users u ON u.id = gm.user_id AND u.is_active = 1
+              WHERE gm.group_id = ?
+                AND gm.user_id = ?
+                AND gm.left_at IS NULL
+            `).bind(groupId, targetUserId).first();
+
+            if (!target) {
+              return json({
+                success: false,
+                message: "Active group member not found."
+              }, 404);
+            }
+
+            const transferResults = await env.DB.batch([
+              env.DB.prepare(`
+                UPDATE group_chats
+                SET created_by = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND created_by = ?
+                  AND is_active = 1
+                  AND EXISTS (
+                    SELECT 1
+                    FROM group_members gm
+                    JOIN users u ON u.id = gm.user_id AND u.is_active = 1
+                    WHERE gm.group_id = ?
+                      AND gm.user_id = ?
+                      AND gm.left_at IS NULL
+                  )
+              `).bind(targetUserId, groupId, currentUser.id, groupId, targetUserId),
+
+              env.DB.prepare(`
+                UPDATE group_members
+                SET role = 'admin'
+                WHERE group_id = ?
+                  AND user_id = ?
+                  AND left_at IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM group_chats
+                    WHERE id = ? AND created_by = ?
+                  )
+              `).bind(groupId, currentUser.id, groupId, targetUserId),
+
+              env.DB.prepare(`
+                UPDATE group_members
+                SET role = 'admin'
+                WHERE group_id = ?
+                  AND user_id = ?
+                  AND left_at IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM group_chats
+                    WHERE id = ? AND created_by = ?
+                  )
+              `).bind(groupId, targetUserId, groupId, targetUserId)
+            ]);
+
+            if (Number(transferResults[0]?.meta?.changes || 0) !== 1) {
+              return json({
+                success: false,
+                message: "Ownership transfer could not be completed. Please retry."
+              }, 409);
+            }
+
+            return json({
+              success: true,
+              message: "Group ownership transferred successfully.",
+              newOwnerId: targetUserId
+            });
+          }
+
+          const groupRoute = chatPath.match(
+            /^\/api\/chats\/groups\/([a-f0-9]{24})(?:\/(members|leave|messages)(?:\/([a-f0-9]{24}))?)?$/
+          );
+
+          if (groupRoute) {
+            const groupId = groupRoute[1];
+            const section = groupRoute[2] || "";
+            const targetUserId = groupRoute[3] || "";
+
+            const membership = await env.DB.prepare(`
+              SELECT gm.role, g.created_by
+              FROM group_members gm
+              JOIN group_chats g ON g.id = gm.group_id
+              WHERE gm.group_id = ?
+                AND gm.user_id = ?
+                AND gm.left_at IS NULL
+                AND g.is_active = 1
+            `).bind(groupId, currentUser.id).first();
+
+            if (!membership) {
+              return json({ success: false, message: "Group not found." }, 404);
+            }
+
+            if (!section && method === "GET") {
+              const group = await env.DB.prepare(`
+                SELECT id, name, description, created_by, created_at, updated_at
+                FROM group_chats
+                WHERE id = ? AND is_active = 1
+              `).bind(groupId).first();
+
+              const result = await env.DB.prepare(`
+                SELECT u.id, u.name, gm.role, gm.joined_at
+                FROM group_members gm
+                JOIN users u ON u.id = gm.user_id
+                WHERE gm.group_id = ?
+                  AND gm.left_at IS NULL
+                  AND u.is_active = 1
+                ORDER BY
+                  CASE WHEN gm.role = 'admin' THEN 0 ELSE 1 END,
+                  gm.joined_at ASC
+              `).bind(groupId).all();
+
+              return json({
+                success: true,
+                group: {
+                  id: group.id,
+                  name: group.name,
+                  description: group.description,
+                  createdBy: group.created_by,
+                  createdAt: group.created_at,
+                  updatedAt: group.updated_at
+                },
+                members: (result.results || []).map(row => ({
+                  id: row.id,
+                  name: row.name,
+                  role: row.role,
+                  joinedAt: row.joined_at
+                }))
+              });
+            }
+
+            if (section === "members" && !targetUserId && method === "POST") {
+              if (membership.role !== "admin") {
+                return json({ success: false, message: "Only group admins can add members." }, 403);
+              }
+
+              let body;
+              try {
+                body = await request.json();
+              } catch {
+                return json({ success: false, message: "Invalid JSON." }, 400);
+              }
+
+              if (!Array.isArray(body?.userIds) || body.userIds.length < 1 || body.userIds.length > 50) {
+                return json({ success: false, message: "Provide between 1 and 50 user IDs." }, 400);
+              }
+
+              const userIds = [...new Set(body.userIds.map(id =>
+                typeof id === "string" ? id.trim() : ""
+              ))];
+
+              if (userIds.some(id => !/^[a-f0-9]{24}$/.test(id))) {
+                return json({ success: false, message: "One or more user IDs are invalid." }, 400);
+              }
+
+              const placeholders = userIds.map(() => "?").join(",");
+              const activeUsers = await env.DB.prepare(`
+                SELECT id FROM users
+                WHERE is_active = 1 AND id IN (${placeholders})
+              `).bind(...userIds).all();
+
+              if ((activeUsers.results || []).length !== userIds.length) {
+                return json({ success: false, message: "One or more users were not found or are inactive." }, 404);
+              }
+
+              const statements = userIds
+                .filter(id => id !== currentUser.id)
+                .map(id => env.DB.prepare(`
+                  INSERT INTO group_members (group_id, user_id, role, added_by)
+                  VALUES (?, ?, 'member', ?)
+                  ON CONFLICT(group_id, user_id) DO UPDATE SET
+                    role = CASE
+                      WHEN group_members.left_at IS NOT NULL THEN 'member'
+                      ELSE group_members.role
+                    END,
+                    joined_at = CASE
+                      WHEN group_members.left_at IS NOT NULL THEN CURRENT_TIMESTAMP
+                      ELSE group_members.joined_at
+                    END,
+                    left_at = NULL,
+                    added_by = CASE
+                      WHEN group_members.left_at IS NOT NULL THEN excluded.added_by
+                      ELSE group_members.added_by
+                    END
+                  WHERE group_members.left_at IS NOT NULL
+                `).bind(groupId, id, currentUser.id));
+
+              const batchResults = statements.length > 0
+                ? await env.DB.batch(statements)
+                : [];
+
+              const addedCount = batchResults.reduce(
+                (total, result) => total + Number(result.meta?.changes || 0),
+                0
+              );
+
+              return json({
+                success: true,
+                message: "Group members added.",
+                addedCount
+              });
+            }
+
+            if (section === "members" && targetUserId && method === "DELETE") {
+              if (membership.role !== "admin") {
+                return json({ success: false, message: "Only group admins can remove members." }, 403);
+              }
+
+              const target = await env.DB.prepare(`
+                SELECT role FROM group_members
+                WHERE group_id = ? AND user_id = ? AND left_at IS NULL
+              `).bind(groupId, targetUserId).first();
+
+              if (!target) {
+                return json({ success: false, message: "Active group member not found." }, 404);
+              }
+
+              if (targetUserId === membership.created_by) {
+                return json({ success: false, message: "The group creator cannot be removed." }, 403);
+              }
+
+              if (target.role === "admin" && currentUser.id !== membership.created_by) {
+                return json({ success: false, message: "Only the group creator can remove another admin." }, 403);
+              }
+
+              await env.DB.prepare(`
+                UPDATE group_members
+                SET left_at = CURRENT_TIMESTAMP
+                WHERE group_id = ? AND user_id = ? AND left_at IS NULL
+              `).bind(groupId, targetUserId).run();
+
+              return json({ success: true, message: "Member removed from group." });
+            }
+
+            if (section === "leave" && method === "POST") {
+              if (currentUser.id === membership.created_by) {
+                return json({
+                  success: false,
+                  message: "The group creator must transfer ownership before leaving."
+                }, 409);
+              }
+
+              if (membership.role === "admin") {
+                const otherAdmins = await env.DB.prepare(`
+                  SELECT COUNT(*) AS total
+                  FROM group_members
+                  WHERE group_id = ?
+                    AND role = 'admin'
+                    AND left_at IS NULL
+                    AND user_id != ?
+                `).bind(groupId, currentUser.id).first();
+
+                if (Number(otherAdmins?.total || 0) === 0) {
+                  return json({
+                    success: false,
+                    message: "You are the only admin. Promote another member before leaving."
+                  }, 409);
+                }
+              }
+
+              await env.DB.prepare(`
+                UPDATE group_members
+                SET left_at = CURRENT_TIMESTAMP
+                WHERE group_id = ? AND user_id = ? AND left_at IS NULL
+              `).bind(groupId, currentUser.id).run();
+
+              return json({ success: true, message: "You have left the group." });
+            }
+
+            if (section === "messages" && !targetUserId && method === "GET") {
+              const requested = Number(url.searchParams.get("limit") || 30);
+              const limit = Number.isInteger(requested)
+                ? Math.min(Math.max(requested, 1), 50)
+                : 30;
+
+              const before = url.searchParams.get("before");
+              let result;
+
+              if (before) {
+                if (!/^[a-f0-9]{24}$/.test(before)) {
+                  return json({ success: false, message: "Invalid before message ID." }, 400);
+                }
+
+                const cursor = await env.DB.prepare(`
+                  SELECT created_at, id
+                  FROM group_messages
+                  WHERE id = ? AND group_id = ?
+                `).bind(before, groupId).first();
+
+                if (!cursor) {
+                  return json({ success: false, message: "Message cursor not found." }, 404);
+                }
+
+                result = await env.DB.prepare(`
+                  SELECT id, sender_id, body, created_at, edited_at
+                  FROM group_messages
+                  WHERE group_id = ?
+                    AND deleted_at IS NULL
+                    AND (created_at < ? OR (created_at = ? AND id < ?))
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?
+                `).bind(groupId, cursor.created_at, cursor.created_at, cursor.id, limit).all();
+              } else {
+                result = await env.DB.prepare(`
+                  SELECT id, sender_id, body, created_at, edited_at
+                  FROM group_messages
+                  WHERE group_id = ? AND deleted_at IS NULL
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?
+                `).bind(groupId, limit).all();
+              }
+
+              if (!before && result.results?.length) {
+                const latestReadMessage = result.results[0];
+
+                await env.DB.prepare(`
+                  UPDATE group_members
+                  SET last_read_message_id = ?,
+                      last_read_at = ?
+                  WHERE group_id = ?
+                    AND user_id = ?
+                    AND left_at IS NULL
+                `).bind(
+                  latestReadMessage.id,
+                  latestReadMessage.created_at,
+                  groupId,
+                  currentUser.id
+                ).run();
+              }
+
+              const messages = (result.results || []).reverse().map(m => ({
+                id: m.id,
+                senderId: m.sender_id,
+                body: m.body,
+                createdAt: m.created_at,
+                editedAt: m.edited_at
+              }));
+
+              return json({ success: true, messages });
+            }
+
+            if (section === "messages" && !targetUserId && method === "POST") {
+              let body;
+              try {
+                body = await request.json();
+              } catch {
+                return json({ success: false, message: "Invalid JSON." }, 400);
+              }
+
+              const messageBody = typeof body?.body === "string" ? body.body.trim() : "";
+
+              if (!messageBody || messageBody.length > 5000) {
+                return json({
+                  success: false,
+                  message: "Message must contain between 1 and 5000 characters."
+                }, 400);
+              }
+
+              const messageId = createObjectId();
+
+              const writeResults = await env.DB.batch([
+                env.DB.prepare(`
+                  INSERT INTO group_messages (id, group_id, sender_id, body)
+                  SELECT ?, ?, ?, ?
+                  WHERE EXISTS (
+                    SELECT 1
+                    FROM group_members gm
+                    JOIN group_chats g ON g.id = gm.group_id
+                    WHERE gm.group_id = ?
+                      AND gm.user_id = ?
+                      AND gm.left_at IS NULL
+                      AND g.is_active = 1
+                  )
+                `).bind(
+                  messageId,
+                  groupId,
+                  currentUser.id,
+                  messageBody,
+                  groupId,
+                  currentUser.id
+                ),
+                env.DB.prepare(`
+                  UPDATE group_chats
+                  SET last_message_at = CURRENT_TIMESTAMP,
+                      updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ?
+                    AND is_active = 1
+                    AND EXISTS (
+                      SELECT 1 FROM group_messages
+                      WHERE id = ?
+                    )
+                `).bind(groupId, messageId)
+              ]);
+
+              if (Number(writeResults[0]?.meta?.changes || 0) !== 1) {
+                return json({
+                  success: false,
+                  message: "You are no longer an active member of this group."
+                }, 403);
+              }
+
+              const saved = await env.DB.prepare(`
+                SELECT id, sender_id, body, created_at
+                FROM group_messages
+                WHERE id = ?
+              `).bind(messageId).first();
+
+              return json({
+                success: true,
+                message: {
+                  id: saved.id,
+                  senderId: saved.sender_id,
+                  body: saved.body,
+                  createdAt: saved.created_at
+                }
+              }, 201);
+            }
+
+            return json({ success: false, message: "Group endpoint not found or method not allowed." }, 404);
+          }
+
+          // END PECONNECT GROUP MESSAGING API
+
+
           const match = chatPath.match(/^\/api\/chats\/([a-f0-9]{24})\/messages$/);
 
           if (match) {
