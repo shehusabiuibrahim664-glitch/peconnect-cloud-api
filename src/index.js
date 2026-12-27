@@ -543,6 +543,270 @@ export default {
           }
         }
 
+
+        // PECONNECT MEDIA API — R2 + D1
+        const mediaIdMatch = path.match(/^\/api\/media\/([a-f0-9]{24})$/);
+        const isMediaUpload = path === "/api/media/upload";
+        const isMediaRequest = isMediaUpload || Boolean(mediaIdMatch);
+
+        if (isMediaRequest) {
+          if (!currentUser) {
+            return json({
+              success: false,
+              error: "Authentication required."
+            }, 401);
+          }
+
+          if (!env.MEDIA) {
+            return json({
+              success: false,
+              error: "Media storage unavailable."
+            }, 503);
+          }
+
+          if (isMediaUpload && request.method === "POST") {
+            const purpose = url.searchParams.get("purpose") || "";
+            const allowedPurposes = [
+              "profile",
+              "post",
+              "story",
+              "chat",
+              "group_chat"
+            ];
+
+            if (!allowedPurposes.includes(purpose)) {
+              return json({
+                success: false,
+                error: "Invalid media purpose."
+              }, 400);
+            }
+
+            const contentType = (
+              request.headers.get("Content-Type") || ""
+            ).split(";")[0].trim().toLowerCase();
+
+            const imageTypes = [
+              "image/jpeg",
+              "image/png",
+              "image/webp",
+              "image/gif"
+            ];
+
+            const videoTypes = [
+              "video/mp4",
+              "video/webm",
+              "video/quicktime"
+            ];
+
+            let mediaType;
+            let maxSize;
+
+            if (imageTypes.includes(contentType)) {
+              mediaType = "image";
+              maxSize = 10 * 1024 * 1024;
+            } else if (videoTypes.includes(contentType)) {
+              mediaType = "video";
+              maxSize = 50 * 1024 * 1024;
+            } else {
+              return json({
+                success: false,
+                error: "Unsupported media content type."
+              }, 415);
+            }
+
+            const declaredLength = Number(
+              request.headers.get("Content-Length") || 0
+            );
+
+            if (declaredLength > maxSize) {
+              return json({
+                success: false,
+                error: "Media file exceeds the size limit."
+              }, 413);
+            }
+
+            // Read the request incrementally and stop at the size limit.
+            if (!request.body) {
+              return json({
+                success: false,
+                error: "Media file is empty."
+              }, 400);
+            }
+
+            const reader = request.body.getReader();
+            const chunks = [];
+            let sizeBytes = 0;
+
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                sizeBytes += value.byteLength;
+
+                if (sizeBytes > maxSize) {
+                  await reader.cancel();
+                  return json({
+                    success: false,
+                    error: "Media file exceeds the size limit."
+                  }, 413);
+                }
+
+                chunks.push(value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+
+            if (sizeBytes === 0) {
+              return json({
+                success: false,
+                error: "Media file is empty."
+              }, 400);
+            }
+
+            const bodyBytes = new Uint8Array(sizeBytes);
+            let offset = 0;
+
+            for (const chunk of chunks) {
+              bodyBytes.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+
+            // Verify file signatures instead of trusting Content-Type alone.
+            const startsWith = (...bytes) =>
+              bytes.every((byte, index) => bodyBytes[index] === byte);
+
+            const ascii = (start, length) =>
+              String.fromCharCode(...bodyBytes.slice(start, start + length));
+
+            let validSignature = false;
+
+            if (contentType === "image/jpeg") {
+              validSignature = startsWith(0xFF, 0xD8, 0xFF);
+            } else if (contentType === "image/png") {
+              validSignature = startsWith(
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+              );
+            } else if (contentType === "image/gif") {
+              validSignature =
+                ascii(0, 6) === "GIF87a" || ascii(0, 6) === "GIF89a";
+            } else if (contentType === "image/webp") {
+              validSignature =
+                ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP";
+            } else if (
+              contentType === "video/mp4" ||
+              contentType === "video/quicktime"
+            ) {
+              const brand = ascii(8, 4);
+              validSignature =
+                ascii(4, 4) === "ftyp" &&
+                (contentType === "video/quicktime"
+                  ? brand === "qt  "
+                  : brand !== "qt  ");
+            } else if (contentType === "video/webm") {
+              validSignature = startsWith(0x1A, 0x45, 0xDF, 0xA3);
+            }
+
+            if (!validSignature) {
+              return json({
+                success: false,
+                error: "File content does not match its declared media type."
+              }, 415);
+            }
+
+            const mediaId = createObjectId();
+            const objectKey = `${currentUser.id}/${mediaId}`;
+
+            await env.MEDIA.put(objectKey, bodyBytes, {
+              httpMetadata: {
+                contentType
+              }
+            });
+
+            try {
+              await env.DB.prepare(`
+                INSERT INTO media_objects
+                (id, owner_id, object_key, media_type, content_type, size_bytes, purpose)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+              `).bind(
+                mediaId,
+                currentUser.id,
+                objectKey,
+                mediaType,
+                contentType,
+                sizeBytes,
+                purpose
+              ).run();
+            } catch (error) {
+              await env.MEDIA.delete(objectKey).catch(() => {});
+              throw error;
+            }
+
+            return json({
+              success: true,
+              media: {
+                id: mediaId,
+                mediaType,
+                contentType,
+                sizeBytes,
+                purpose
+              }
+            }, 201);
+          }
+
+          if (mediaIdMatch && request.method === "GET") {
+            const mediaId = mediaIdMatch[1];
+
+            const media = await env.DB.prepare(`
+              SELECT id, owner_id, object_key, media_type,
+                     content_type, size_bytes, purpose
+              FROM media_objects
+              WHERE id = ? AND owner_id = ?
+            `).bind(
+              mediaId,
+              currentUser.id
+            ).first();
+
+            if (!media) {
+              return json({
+                success: false,
+                error: "Media not found."
+              }, 404);
+            }
+
+            const object = await env.MEDIA.get(media.object_key);
+
+            if (!object) {
+              return json({
+                success: false,
+                error: "Media file not found in storage."
+              }, 404);
+            }
+
+            const headers = new Headers({
+              "Content-Type": object.httpMetadata?.contentType || media.content_type,
+              "Content-Length": String(object.size ?? media.size_bytes),
+              "Cache-Control": "private, no-store",
+              "X-Content-Type-Options": "nosniff",
+              "Access-Control-Allow-Origin": "*",
+              "Access-Control-Allow-Methods": "GET, OPTIONS"
+            });
+
+            return new Response(object.body, {
+              status: 200,
+              headers
+            });
+          }
+
+          return json({
+            success: false,
+            error: "Method not allowed."
+          }, 405);
+        }
+
+        // END PECONNECT MEDIA API
+
         const protectedPaths = [
           "/api/contacts/lookup",
           "/api/subscription/",
