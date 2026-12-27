@@ -15,3 +15,7 @@ class_name = "SignalingRoom"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SignalingRoom"]
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "peconnect-media"
