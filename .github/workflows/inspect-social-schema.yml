@@ -11,20 +11,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Inspect social tables (read only)
+      - name: Query D1 social schema (read only)
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_DATABASE_ID: c9ebd740-f86b-416b-97f7-8e7f1ad841a9
         run: |
-          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
-            --remote \
-            --file migrations/inspect-social-schema.sql \
-            --json
+          set -euo pipefail
+
+          RESPONSE=$(curl -fsS \
+            -X POST \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${CF_DATABASE_ID}/query" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"sql":"SELECT name, sql FROM sqlite_master WHERE type='\''table'\'' AND name IN ('\''posts'\'','\''post_media'\'','\''post_likes'\'','\''post_comments'\'','\''stories'\'','\''story_views'\'') ORDER BY name;"}')
+
+          echo "===== API SUCCESS STATUS ====="
+          echo "$RESPONSE" | jq '.success'
+
+          echo
+          echo "===== ACTUAL SOCIAL TABLE SCHEMA ====="
+          echo "$RESPONSE" | jq -r '.result[]?.results[]? | "TABLE: \(.name)\nSQL: \(.sql)\n"'
+
+          echo
+          echo "===== DATABASE CHANGE CHECK ====="
+          echo "$RESPONSE" | jq '.result[]?.meta | {changes, changed_db, rows_written}'
