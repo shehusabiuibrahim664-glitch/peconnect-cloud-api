@@ -1,6 +1,12 @@
-PRAGMA table_info(posts);
-PRAGMA table_info(post_media);
-PRAGMA table_info(post_likes);
-PRAGMA table_info(post_comments);
-PRAGMA table_info(stories);
-PRAGMA table_info(story_views);
+SELECT name, sql
+FROM sqlite_master
+WHERE type = 'table'
+AND name IN (
+  'posts',
+  'post_media',
+  'post_likes',
+  'post_comments',
+  'stories',
+  'story_views'
+)
+ORDER BY name;
