@@ -26,4 +26,5 @@ jobs:
         run: |
           npx --yes wrangler@4.177.0 d1 execute peconnect-db \
             --remote \
-            --file migrations/inspect-social-schema.sql
+            --file migrations/inspect-social-schema.sql \
+            --json
