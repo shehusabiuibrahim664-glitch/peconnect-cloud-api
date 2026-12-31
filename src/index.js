@@ -1,6 +1,7 @@
 import { SignalingRoom } from "./signaling.js";
 export { SignalingRoom };
 import bcrypt from "bcryptjs";
+import { handleSocialRequest } from "./social.js";
 
 const json = (data, status = 200) =>
   Response.json(data, {
@@ -8,7 +9,7 @@ const json = (data, status = 200) =>
     headers: {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS"
     }
   });
 
@@ -128,7 +129,7 @@ export default {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Headers": "Content-Type, Authorization",
-          "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"
+          "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS"
         }
       });
     }
@@ -545,6 +546,14 @@ export default {
 
 
 
+
+        // PECONNECT SOCIAL API
+        const socialResponse = await handleSocialRequest(
+          request,
+          env,
+          currentUser
+        );
+        if (socialResponse) return socialResponse;
 
         // PECONNECT PRIVATE MESSAGING API
 
@@ -1656,10 +1665,35 @@ export default {
             const mediaId = mediaIdMatch[1];
 
             const media = await env.DB.prepare(`
-              SELECT id, owner_id, object_key, media_type,
-                     content_type, size_bytes, purpose
-              FROM media_objects
-              WHERE id = ? AND owner_id = ?
+              SELECT m.id, m.owner_id, m.object_key, m.media_type,
+                     m.content_type, m.size_bytes, m.purpose
+              FROM media_objects m
+              WHERE m.id = ?
+                AND (
+                  m.owner_id = ?
+                  OR (
+                    m.purpose = 'post'
+                    AND EXISTS (
+                      SELECT 1
+                      FROM post_media pm
+                      JOIN posts p ON p.id = pm.post_id
+                      WHERE pm.media_id = m.id
+                        AND p.visibility = 'public'
+                        AND p.deleted_at IS NULL
+                    )
+                  )
+                  OR (
+                    m.purpose = 'story'
+                    AND EXISTS (
+                      SELECT 1
+                      FROM stories s
+                      WHERE s.media_id = m.id
+                        AND s.visibility = 'public'
+                        AND s.deleted_at IS NULL
+                        AND s.expires_at > CURRENT_TIMESTAMP
+                    )
+                  )
+                )
             `).bind(
               mediaId,
               currentUser.id
