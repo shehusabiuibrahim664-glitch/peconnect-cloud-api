@@ -1,0 +1,109 @@
+name: PECONNECT Social API Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - test/social-api
+    paths:
+      - "src/**"
+      - "migrations/0001_media_objects.sql"
+      - "migrations/0002_private_messaging.sql"
+      - "migrations/0003_group_messaging.sql"
+      - "migrations/0004_group_security_improvements.sql"
+      - "migrations/0005_social_feed.sql"
+      - "tests/social-api.integration.mjs"
+      - ".github/workflows/social-api-test.yml"
+      - "wrangler.toml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "migrations/0001_media_objects.sql"
+      - "migrations/0002_private_messaging.sql"
+      - "migrations/0003_group_messaging.sql"
+      - "migrations/0004_group_security_improvements.sql"
+      - "migrations/0005_social_feed.sql"
+      - "tests/social-api.integration.mjs"
+      - ".github/workflows/social-api-test.yml"
+      - "wrangler.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  social-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Create isolated local D1 schema
+        run: |
+          npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+            --local \
+            --file=tests/fixtures/test-users.sql
+
+          for migration in \
+            migrations/0001_media_objects.sql \
+            migrations/0002_private_messaging.sql \
+            migrations/0003_group_messaging.sql \
+            migrations/0004_group_security_improvements.sql \
+            migrations/0005_social_feed.sql
+          do
+            echo "Applying local migration: $migration"
+            npx --yes wrangler@4.177.0 d1 execute peconnect-db \
+              --local \
+              --file="$migration"
+          done
+
+      - name: Start Worker locally
+        env:
+          JWT_SECRET: peconnect-ci-only-test-secret
+        run: |
+          npx --yes wrangler@4.177.0 dev \
+            --local \
+            --ip 127.0.0.1 \
+            --port 8787 \
+            --var JWT_SECRET:peconnect-ci-only-test-secret \
+            > /tmp/peconnect-social-worker.log 2>&1 &
+
+          echo $! > /tmp/peconnect-social-worker.pid
+
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:8787/health; then
+              echo
+              echo "Social test Worker is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Worker failed to start:"
+          cat /tmp/peconnect-social-worker.log
+          exit 1
+
+      - name: Run Social API integration tests
+        env:
+          API_BASE_URL: http://127.0.0.1:8787
+        run: node tests/social-api.integration.mjs
+
+      - name: Show Worker logs if test fails
+        if: failure()
+        run: cat /tmp/peconnect-social-worker.log
+
+      - name: Stop local Worker
+        if: always()
+        run: |
+          if [ -f /tmp/peconnect-social-worker.pid ]; then
+            kill "$(cat /tmp/peconnect-social-worker.pid)" || true
+          fi
